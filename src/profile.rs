@@ -128,6 +128,15 @@ pub const MODELS: &[Model] = &[
         requires_device: true,
         extract: extract_youhua_pt1570_cu,
     },
+    Model {
+        name: "vsol-v2905h",
+        aliases: &[],
+        image_size: 0x0001_0000,
+        requires_env: false,
+        requires_static_conf: false,
+        requires_device: true,
+        extract: extract_vsol_v2905h,
+    },
 ];
 
 pub fn model(name: &str) -> Result<&'static Model, String> {
@@ -268,6 +277,47 @@ fn extract_youhua_pt1570_h10_ct_2p5g(input: &Input<'_>) -> Result<Vec<Section>, 
     Ok(sections)
 }
 
+/// VSOL V2905H (RTL9615C, 10G-EPON, 10GE + 4GE + USB, no radios).
+///
+/// Identity comes from `ubi_Config`, same as the Realtek-based boards, and the
+/// material is complete enough to fill every identity field - `ELAN_MAC_ADDR`,
+/// `EPON_LLID_TBL.macAddr`, `GPON_SN`, `PON_VENDOR_ID` (ZXHN), `EPON_ONU_MODEL`
+/// (V105), `GPON_ONU_MODEL` (MONUV105), `HW_HWVER` (V1.3), `OMCI_SW_VER1` and
+/// `OMCC_VER` (128 -> 0x80) are all present and non-empty on the stock unit.
+///
+/// Three things are deliberately absent:
+///
+///   * Wi-Fi calibration. This build has no radios: `HW_RF_TYPE=7` and
+///     `HW_RFE_TYPE=255`, and every `HW_WLAN*_TX_POWER_*` table in
+///     `config_hs.xml` is all zero. `extract_wifi_sections` would abort on the
+///     missing `HW_RX_GAINGAP_*`/`HW_THERMAL_*`/`HW_*_TSSI_*` fields, and
+///     fabricating them would put invented numbers in a calibration slot. Both
+///     `WIFI_CAL_*` fields stay 0xFF, exactly as on the PT1500.
+///   * BOSA calibration. `ubi_Config` holds only the four XML files, `scfg.txt`
+///     and `default_scfg.txt` - there is no `rtkbosa_k.bin` and no
+///     `rtkoltbosa_k.bin` anywhere in the volume, so both slots stay 0xFF.
+///   * FPGA. No `ubi_fpga` volume exists and `HW_OLTFPGA_CIPHERTEXT` is eight
+///     zero words, so `FPGA_CIPHERTEXT` and `FPGA_IMAGE` stay 0xFF as well.
+///
+/// `DEVICE_SN` is filled here, unlike the other Realtek boards: this unit does
+/// carry a per-unit `HW_SERIAL_NO` and nothing else on the box can supply one.
+///
+/// The four XML files are stored XOR-scrambled; `realtek::load_config` detects
+/// and undoes that, so nothing extra is needed here.
+fn extract_vsol_v2905h(input: &Input<'_>) -> Result<Vec<Section>, String> {
+    let device = input.device()?;
+    let config = realtek::load_config(device)?;
+    realtek::warn_backup_in_config(&config, realtek::HS_BACKUP_FILE);
+    let (mut sections, _base_mac) = realtek::extract_identity_sections(&config)?;
+    if let Some(serial) = optional_field(&config.hs, "HW_SERIAL_NO")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        sections.push(section_string("DEVICE_SN", &serial)?);
+    }
+    Ok(sections)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,6 +355,7 @@ mod tests {
             model("youhua-pt1570-r10-cu-4ge").unwrap().name,
             "youhua-pt1570-r10-4ge"
         );
+        assert_eq!(model("vsol-v2905h").unwrap().name, "vsol-v2905h");
         assert!(model("unknown-board").is_err());
     }
 

@@ -10,16 +10,68 @@ pub const HS_CONFIG_FILE: &str = "config_hs.xml";
 pub const HS_BACKUP_FILE: &str = "config_hs_bak.xml";
 pub const CURRENT_CONFIG_FILE: &str = "config.xml";
 
+/// Some vendor builds store the four XML files scrambled instead of in clear
+/// text. The transform is a byte-wise XOR against this 8-byte key, applied from
+/// offset 0 with the key index running modulo 8 - i.e. the first byte is XORed
+/// with `t`, the ninth with `t` again. It is not encryption (the key is the
+/// same on every unit of a given build and the output is 100% printable
+/// ASCII), it only stops the file from being read off the flash with `strings`.
+///
+/// The V2905H is the first board seen with it. Nothing in the file says so, so
+/// detection is by content: a file is used as-is when it is already UTF-8 XML,
+/// and descrambled only when it is not. Clear-text boards therefore take the
+/// first branch and are byte-for-byte unaffected.
+const XML_SCRAMBLE_KEY: &[u8; 8] = b"tecomtec";
+
+fn descramble(data: &[u8]) -> Vec<u8> {
+    data.iter()
+        .enumerate()
+        .map(|(i, byte)| byte ^ XML_SCRAMBLE_KEY[i % XML_SCRAMBLE_KEY.len()])
+        .collect()
+}
+
+fn looks_like_xml(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with('<') && trimmed.contains('>')
+}
+
 pub struct ConfigFiles {
     pub files: Files,
     pub hs: String,
     pub cs: String,
 }
 
+/// Decode one XML file to text, transparently undoing the vendor's XOR layer.
+fn decode_xml(data: &[u8], name: &str) -> Result<String, String> {
+    if let Ok(text) = std::str::from_utf8(data) {
+        if looks_like_xml(text) {
+            return Ok(text.to_string());
+        }
+    }
+    let plain = descramble(data);
+    let text = String::from_utf8(plain).map_err(|_| {
+        format!("{name} is neither XML text nor a scrambled copy of one")
+    })?;
+    if !looks_like_xml(&text) {
+        return Err(format!("{name} is not XML after descrambling"));
+    }
+    Ok(text)
+}
+
 pub fn load_config(device: &UbiImage) -> Result<ConfigFiles, String> {
     let files = ubifs::extract(&device.volume(CONFIG_VOLUME)?.lebs)?;
-    let hs = read_text(&files, HS_CONFIG_FILE)?.to_string();
-    let cs = read_text(&files, CURRENT_CONFIG_FILE)?.to_string();
+    let hs = decode_xml(
+        files
+            .get(HS_CONFIG_FILE)
+            .ok_or_else(|| format!("{HS_CONFIG_FILE} is missing from {CONFIG_VOLUME}"))?,
+        HS_CONFIG_FILE,
+    )?;
+    let cs = decode_xml(
+        files
+            .get(CURRENT_CONFIG_FILE)
+            .ok_or_else(|| format!("{CURRENT_CONFIG_FILE} is missing from {CONFIG_VOLUME}"))?,
+        CURRENT_CONFIG_FILE,
+    )?;
     require_wrapped(
         &hs,
         "<Config_Information_File_HS>",
@@ -36,15 +88,16 @@ pub fn load_config(device: &UbiImage) -> Result<ConfigFiles, String> {
 }
 
 pub fn warn_backup_in_config(config: &ConfigFiles, name: &str) {
-    if config
-        .files
-        .get(name)
-        .is_some_and(|copy| copy != config.hs.as_bytes())
-    {
-        eprintln!(
-            "warning: hardware configuration copy {name} in {CONFIG_VOLUME} disagrees; using {HS_CONFIG_FILE}"
-        );
+    let Some(copy) = config.files.get(name) else {
+        return;
+    };
+    // The backup may itself be scrambled, so compare decoded text, not bytes.
+    if decode_xml(copy, name).is_ok_and(|text| text == config.hs) {
+        return;
     }
+    eprintln!(
+        "warning: hardware configuration copy {name} in {CONFIG_VOLUME} disagrees; using {HS_CONFIG_FILE}"
+    );
 }
 
 pub fn warn_backup_in_volume(
@@ -55,12 +108,13 @@ pub fn warn_backup_in_volume(
 ) {
     if let Some(volume) = device.volumes.get(volume_name) {
         match ubifs::extract_root_file(&volume.lebs, file_name) {
-            Ok(Some(copy)) if copy != hs.as_bytes() => {
+            Ok(Some(copy)) if decode_xml(&copy, file_name).is_ok_and(|text| text == hs) => {}
+            Ok(Some(_)) => {
                 eprintln!(
                     "warning: hardware configuration copy {file_name} in {volume_name} disagrees; using {HS_CONFIG_FILE}"
                 );
             }
-            Ok(_) => {}
+            Ok(None) => {}
             Err(error) => eprintln!("warning: cannot read {file_name} in {volume_name}: {error}"),
         }
     }
@@ -107,7 +161,16 @@ fn format_omcc_version(raw: &str) -> Option<String> {
     Some(format!("0x{val:02x}"))
 }
 
-pub fn extract_wifi_sections(config: &ConfigFiles) -> Result<Vec<Section>, String> {
+/// Everything `ubi_Config` says about the unit that is not Wi-Fi calibration:
+/// the MAC pair, the PON serial and the identifiers the OLT matches on. Returns
+/// the base MAC alongside, because the Wi-Fi sections derive their addresses
+/// from it.
+///
+/// Split out of `extract_wifi_sections` so a board without radios can reuse it
+/// unchanged instead of growing a near-copy that would drift.
+pub fn extract_identity_sections(
+    config: &ConfigFiles,
+) -> Result<(Vec<Section>, [u8; 6]), String> {
     let base_mac = mac::parse(&field(&config.hs, "ELAN_MAC_ADDR")?)?;
     mac::validate_unicast(base_mac)?;
     let epon_mac = match chain_field(&config.cs, "EPON_LLID_TBL", "macAddr") {
@@ -155,6 +218,11 @@ pub fn extract_wifi_sections(config: &ConfigFiles) -> Result<Vec<Section>, Strin
     {
         out.push(section_string("OMCC_VERSION", &omcc_ver)?);
     }
+    Ok((out, base_mac))
+}
+
+pub fn extract_wifi_sections(config: &ConfigFiles) -> Result<Vec<Section>, String> {
+    let (mut out, base_mac) = extract_identity_sections(config)?;
     out.push(Section {
         name: "WIFI_CAL_RADIO0",
         data: flash_calibration(&config.hs, &RADIO0_5G, base_mac)?,
@@ -166,9 +234,52 @@ pub fn extract_wifi_sections(config: &ConfigFiles) -> Result<Vec<Section>, Strin
     Ok(out)
 }
 
-fn read_text<'a>(files: &'a Files, name: &str) -> Result<&'a str, String> {
-    let data = files
-        .get(name)
-        .ok_or_else(|| format!("{name} is missing from {CONFIG_VOLUME}"))?;
-    std::str::from_utf8(data).map_err(|_| format!("{name} is not valid UTF-8"))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HS: &str = "<Config_Information_File_HS>\n\
+<Value Name=\"ELAN_MAC_ADDR\" Value=\"5c9157653505\"/>\n\
+</Config_Information_File_HS>\n";
+
+    fn scramble(data: &[u8]) -> Vec<u8> {
+        // XOR is its own inverse, so the same helper both hides and reveals.
+        descramble(data)
+    }
+
+    #[test]
+    fn descrambles_the_vendor_xor_layer() {
+        let scrambled = scramble(HS.as_bytes());
+        assert_ne!(scrambled, HS.as_bytes());
+        // The scrambled form must not be readable XML, which is the whole point
+        // of the layer and also what makes detection-by-content unambiguous.
+        assert!(!looks_like_xml(std::str::from_utf8(&scrambled).unwrap()));
+        assert_eq!(decode_xml(&scrambled, "config_hs.xml").unwrap(), HS);
+    }
+
+    #[test]
+    fn passes_clear_text_through_untouched() {
+        assert_eq!(decode_xml(HS.as_bytes(), "config_hs.xml").unwrap(), HS);
+    }
+
+    #[test]
+    fn rejects_data_that_is_neither() {
+        let garbage = [0xffu8; 64];
+        assert!(decode_xml(&garbage, "config_hs.xml").is_err());
+    }
+
+    #[test]
+    fn backup_comparison_ignores_the_scramble() {
+        let mut files = Files::new();
+        files.insert(HS_BACKUP_FILE.to_string(), scramble(HS.as_bytes()));
+        let config = ConfigFiles {
+            files,
+            hs: HS.to_string(),
+            cs: String::new(),
+        };
+        // Same text behind a different encoding must not warn; the check only
+        // exists to catch a genuinely different configuration.
+        assert!(decode_xml(config.files.get(HS_BACKUP_FILE).unwrap(), HS_BACKUP_FILE)
+            .is_ok_and(|text| text == config.hs));
+    }
 }
