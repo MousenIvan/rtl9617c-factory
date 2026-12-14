@@ -14,7 +14,7 @@ RTL9617C 平台 Factory 镜像生成工具。从原厂备份的 U-Boot `env`、`
 | `youhua-pt1570-h10-cu-2p5g` | 友华 PT1570-H10-CU 2.5G（联通版，双频 Wi-Fi） | `rtl9617c-pt1570-h10-cu.dts` | 64 KiB | `--device` | `mtd4(ubi_device)` -> `ubi_Config` -> `config_hs.xml` / `config.xml` / 可选 `rtkbosa_k.bin`（同时检查 `ubi_Config`/`ubi_apps` 中的 `config_hs_bak.xml`，不一致时告警并采用 `config_hs.xml`） |
 | `youhua-pt1570-h10-ct-2p5g` | 友华 PT1570-H10-CT 2.5G（电信版，双频 Wi-Fi；Factory 字段与 CU 相同） | 与 `rtl9617c-pt1570-h10-cu.dts` 字段布局一致 | 64 KiB | `--env`（可选 `--env2`）+ `--static-conf` | 1. `mtd1(env)`/`mtd2(env2)` -> `env` -> `kp_*` / `sw_version0/1`；2. `mtd3(static_conf)` -> `NV_CFG` -> `HW_*` |
 | `youhua-pt1570-r10-4ge`<br>（`youhua-pt1570-r10-cu-4ge`） | 友华 PT1570-R10 4GE（联通版，4×GE + 双频 Wi-Fi） | `rtl9617c-pt1570-r10-4ge.dts` | 64 KiB | `--device` | 同 `youhua-pt1570-h10-cu-2p5g` |
-| `vsol-v2905h` | VSOL V2905H（RTL9615C，10G-EPON，10GE + 4×GE + USB，无 Wi-Fi / 无 FPGA / 无 BOSA 校准） | 待 `rtl9617c-openwrt` 新增（U-Boot 侧为 `rtl9617c-vsol-v2905h.dts`） | 64 KiB | `--device` | `mtd4(ubi_device)` -> `ubi_Config` -> `config_hs.xml` / `config.xml`（四个 XML 为 `tecomtec` 8 字节循环 XOR 混淆，工具自动识别并解出） |
+| `vsol-v2905h` | VSOL V2905H（RTL9615C，10G-EPON，10GE + 4×GE + USB，无 Wi-Fi / 无 FPGA / 无 BOSA 校准） | `rtl9617c-vsol-v2905h.dts`（U-Boot 侧同名 DTS） | 64 KiB | `--device` | `mtd4(ubi_device)` -> `ubi_Config` -> `config_hs.xml` / `config.xml`（四个 XML 为 `tecomtec` 8 字节循环 XOR 混淆，工具自动识别并解出） |
 
 > **说明**：
 > - `youhua-pt1570-h10-cu-2p5g` 与 `youhua-pt1570-h10-ct-2p5g` 生成的 **Factory 镜像字段布局完全相同**（64 KiB，含 `0x1000..0x10E0` 身份字段、`0x2000`/`0x3000` 双频 `TYFC0003` Wi-Fi 校准与 `0x4000` BOSA 校准槽位），仅原厂备份的数据存放位置不同：联通版（CU）使用 Realtek `ubi_Config` XML，电信版（CT）身份在 `env`/`env2`（`kp_*`）、双频 Wi-Fi 校准在 `mtd3(static_conf)`（`/** NV_CFG **/`）。
